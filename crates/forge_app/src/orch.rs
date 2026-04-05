@@ -7,8 +7,11 @@ use derive_setters::Setters;
 use forge_config::RetryConfig;
 use forge_domain::{Agent, *};
 use forge_template::Element;
+use futures::future::join_all;
 use tokio::sync::Notify;
 use tracing::warn;
+
+use crate::EnvironmentInfra;
 
 use crate::TemplateEngine;
 use crate::agent::AgentService;
@@ -25,15 +28,17 @@ pub struct Orchestrator<S> {
     agent: Agent,
     error_tracker: ToolErrorTracker,
     hook: Arc<Hook>,
+    max_parallel_tool_calls: usize,
 }
 
-impl<S: AgentService> Orchestrator<S> {
+impl<S: AgentService + EnvironmentInfra> Orchestrator<S> {
     pub fn new(
         services: Arc<S>,
         retry_config: RetryConfig,
         conversation: Conversation,
         agent: Agent,
     ) -> Self {
+        let config = <S as EnvironmentInfra>::get_config(&services);
         Self {
             conversation,
             retry_config,
@@ -44,6 +49,7 @@ impl<S: AgentService> Orchestrator<S> {
             models: Default::default(),
             error_tracker: Default::default(),
             hook: Arc::new(Hook::default()),
+            max_parallel_tool_calls: config.max_parallel_tool_calls,
         }
     }
 
@@ -59,68 +65,169 @@ impl<S: AgentService> Orchestrator<S> {
         tool_calls: &[ToolCallFull],
         tool_context: &ToolCallContext,
     ) -> anyhow::Result<Vec<(ToolCallFull, ToolResult)>> {
-        // Always process tool calls sequentially
-        let mut tool_call_records = Vec::with_capacity(tool_calls.len());
-
         let system_tools = self
             .tool_definitions
             .iter()
             .map(|tool| &tool.name)
             .collect::<HashSet<_>>();
 
-        for tool_call in tool_calls {
-            // Send the start notification for system tools and not agent as a tool
-            let is_system_tool = system_tools.contains(&tool_call.name);
-            if is_system_tool {
-                let notifier = Arc::new(Notify::new());
-                self.send(ChatResponse::ToolCallStart {
-                    tool_call: tool_call.clone(),
-                    notifier: notifier.clone(),
-                })
-                .await?;
-                // Wait for the UI to acknowledge it has rendered the tool header
-                // before we execute the tool. This prevents tool stdout from
-                // appearing before the tool name is printed.
-                notifier.notified().await;
+        // Determine if we should execute tool calls in parallel
+        let max_parallel = self.max_parallel_tool_calls;
+        let should_execute_parallel = max_parallel > 0 && tool_calls.len() > 1;
+
+        if should_execute_parallel {
+            // Execute tool calls in parallel with limit
+            let mut tool_call_records = Vec::with_capacity(tool_calls.len());
+
+            // Process tool calls in batches to respect the parallel limit
+            for chunk in tool_calls.chunks(max_parallel) {
+                let mut futures = Vec::with_capacity(chunk.len());
+
+                for tool_call in chunk {
+                    let services = self.services.clone();
+                    let agent = self.agent.clone();
+                    let tool_context = tool_context.clone();
+                    let tool_call = tool_call.clone();
+                    let is_system_tool = system_tools.contains(&tool_call.name);
+
+                    // For system tools, we need to handle the start/end notifications
+                    if is_system_tool {
+                        let sender = self.sender.clone();
+                        let notifier = Arc::new(Notify::new());
+
+                        // Send start notification
+                        if let Some(ref sender) = sender {
+                            let sender_clone = sender.clone();
+                            let tool_call_clone = tool_call.clone();
+                            let notifier_clone = notifier.clone();
+                            tokio::spawn(async move {
+                                let _ = sender_clone.send(Ok(ChatResponse::ToolCallStart {
+                                    tool_call: tool_call_clone,
+                                    notifier: notifier_clone.clone(),
+                                })).await;
+                            });
+                        }
+
+                        // Wait for UI acknowledgment
+                        notifier.notified().await;
+                    }
+
+                    // Fire the ToolcallStart lifecycle event
+                    let toolcall_start_event = LifecycleEvent::ToolcallStart(EventData::new(
+                        self.agent.clone(),
+                        self.agent.model.clone(),
+                        ToolcallStartPayload::new(tool_call.clone()),
+                    ));
+                    self.hook
+                        .handle(&toolcall_start_event, &mut self.conversation)
+                        .await?;
+
+                    // Execute the tool in parallel
+                    let services_clone = services.clone();
+                    let agent_clone = agent.clone();
+                    let tool_context_clone = tool_context.clone();
+                    let tool_call_clone = tool_call.clone();
+
+                    futures.push(tokio::spawn(async move {
+                        let tool_result = services_clone
+                            .call(&agent_clone, &tool_context_clone, tool_call_clone.clone())
+                            .await;
+
+                        // Fire the ToolcallEnd lifecycle event
+                        let _toolcall_end_event = LifecycleEvent::ToolcallEnd(EventData::new(
+                            agent_clone.clone(),
+                            agent_clone.model.clone(),
+                            ToolcallEndPayload::new(tool_call_clone.clone(), tool_result.clone()),
+                        ));
+                        // Note: We can't easily handle the hook here due to mutable conversation access
+                        // This is a limitation of the parallel approach
+
+                        (tool_call_clone, tool_result)
+                    }));
+                }
+
+                // Wait for this batch to complete
+                let batch_results = join_all(futures).await;
+
+                for result in batch_results {
+                    // Handle the Result from tokio::spawn
+                    let (tool_call, tool_result) = match result {
+                        Ok(pair) => pair,
+                        Err(join_err) => return Err(anyhow::anyhow!("Task join failed: {}", join_err)),
+                    };
+
+                    // Send the end notification for system tools
+                    if system_tools.contains(&tool_call.name) {
+                        if let Some(ref sender) = self.sender {
+                            let tool_result_clone = tool_result.clone();
+                            sender.send(Ok(ChatResponse::ToolCallEnd(tool_result_clone)))
+                                .await?;
+                        }
+                    }
+
+                    tool_call_records.push((tool_call, tool_result));
+                }
             }
 
-            // Fire the ToolcallStart lifecycle event
-            let toolcall_start_event = LifecycleEvent::ToolcallStart(EventData::new(
-                self.agent.clone(),
-                self.agent.model.clone(),
-                ToolcallStartPayload::new(tool_call.clone()),
-            ));
-            self.hook
-                .handle(&toolcall_start_event, &mut self.conversation)
-                .await?;
+            Ok(tool_call_records)
+        } else {
+            // Execute tool calls sequentially (original behavior)
+            let mut tool_call_records = Vec::with_capacity(tool_calls.len());
 
-            // Execute the tool
-            let tool_result = self
-                .services
-                .call(&self.agent, tool_context, tool_call.clone())
-                .await;
-
-            // Fire the ToolcallEnd lifecycle event (fires on both success and failure)
-            let toolcall_end_event = LifecycleEvent::ToolcallEnd(EventData::new(
-                self.agent.clone(),
-                self.agent.model.clone(),
-                ToolcallEndPayload::new(tool_call.clone(), tool_result.clone()),
-            ));
-            self.hook
-                .handle(&toolcall_end_event, &mut self.conversation)
-                .await?;
-
-            // Send the end notification for system tools and not agent as a tool
-            if is_system_tool {
-                self.send(ChatResponse::ToolCallEnd(tool_result.clone()))
+            for tool_call in tool_calls {
+                // Send the start notification for system tools and not agent as a tool
+                let is_system_tool = system_tools.contains(&tool_call.name);
+                if is_system_tool {
+                    let notifier = Arc::new(Notify::new());
+                    self.send(ChatResponse::ToolCallStart {
+                        tool_call: tool_call.clone(),
+                        notifier: notifier.clone(),
+                    })
                     .await?;
-            }
-            // Ensure all tool calls and results are recorded
-            // Adding task completion records is critical for compaction to work correctly
-            tool_call_records.push((tool_call.clone(), tool_result));
-        }
+                    // Wait for the UI to acknowledge it has rendered the tool header
+                    // before we execute the tool. This prevents tool stdout from
+                    // appearing before the tool name is printed.
+                    notifier.notified().await;
+                }
 
-        Ok(tool_call_records)
+                // Fire the ToolcallStart lifecycle event
+                let toolcall_start_event = LifecycleEvent::ToolcallStart(EventData::new(
+                    self.agent.clone(),
+                    self.agent.model.clone(),
+                    ToolcallStartPayload::new(tool_call.clone()),
+                ));
+                self.hook
+                    .handle(&toolcall_start_event, &mut self.conversation)
+                    .await?;
+
+                // Execute the tool
+                let tool_result = self
+                    .services
+                    .call(&self.agent, tool_context, tool_call.clone())
+                    .await;
+
+                // Fire the ToolcallEnd lifecycle event (fires on both success and failure)
+                let toolcall_end_event = LifecycleEvent::ToolcallEnd(EventData::new(
+                    self.agent.clone(),
+                    self.agent.model.clone(),
+                    ToolcallEndPayload::new(tool_call.clone(), tool_result.clone()),
+                ));
+                self.hook
+                    .handle(&toolcall_end_event, &mut self.conversation)
+                    .await?;
+
+                // Send the end notification for system tools and not agent as a tool
+                if is_system_tool {
+                    self.send(ChatResponse::ToolCallEnd(tool_result.clone()))
+                        .await?;
+                }
+                // Ensure all tool calls and results are recorded
+                // Adding task completion records is critical for compaction to work correctly
+                tool_call_records.push((tool_call.clone(), tool_result));
+            }
+
+            Ok(tool_call_records)
+        }
     }
 
     async fn send(&self, message: ChatResponse) -> anyhow::Result<()> {

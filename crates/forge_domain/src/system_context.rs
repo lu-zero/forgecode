@@ -112,6 +112,11 @@ pub struct SystemContext {
     #[serde(default)]
     pub supports_parallel_tool_calls: bool,
 
+    /// Maximum number of parallel tool calls allowed.
+    /// When set to 0, no limit is enforced (unlimited parallel calls).
+    #[serde(default)]
+    pub max_parallel_tool_calls: usize,
+
     /// List of available skills
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<Skill>,

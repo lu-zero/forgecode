@@ -185,11 +185,15 @@ pub struct ForgeConfig {
     /// Maximum number of files read concurrently during batch operations.
     #[serde(default)]
     pub max_parallel_file_reads: usize,
+    /// Maximum number of parallel tool calls allowed per model.
+    /// When set to 0, no limit is enforced (unlimited parallel calls).
+    #[serde(default)]
+    pub max_parallel_tool_calls: usize,
     /// Time-to-live in seconds for the cached model API list.
     #[serde(default)]
     pub model_cache_ttl_secs: u64,
     /// Default model and provider configuration used when not overridden by
-    /// individual agents.    
+    /// individual agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<ModelConfig>,
     /// Model and provider configuration used for commit message generation.

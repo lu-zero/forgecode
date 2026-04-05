@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use strum::IntoEnumIterator;
 use tracing::debug;
 
-use crate::{ShellService, SkillFetchService, TemplateEngine};
+use crate::{EnvironmentInfra, ShellService, SkillFetchService, TemplateEngine};
 
 #[derive(Setters)]
 pub struct SystemPrompt<S> {
@@ -27,7 +27,7 @@ pub struct SystemPrompt<S> {
     template_config: TemplateConfig,
 }
 
-impl<S: SkillFetchService + ShellService> SystemPrompt<S> {
+impl<S: SkillFetchService + ShellService + EnvironmentInfra> SystemPrompt<S> {
     pub fn new(services: Arc<S>, environment: Environment, agent: Agent) -> Self {
         Self {
             services,
@@ -112,6 +112,7 @@ impl<S: SkillFetchService + ShellService> SystemPrompt<S> {
                 files,
                 custom_rules: custom_rules.join("\n\n"),
                 supports_parallel_tool_calls,
+                max_parallel_tool_calls: <S as EnvironmentInfra>::get_config(&self.services).max_parallel_tool_calls,
                 skills,
                 model: None,
                 tool_names,
